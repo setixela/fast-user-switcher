@@ -82,10 +82,12 @@ private struct Tile: Equatable {
   let element: AXUIElement
   let rect: CGRect
   let labels: [String]
+  let roleDescription: String
   init?(_ e: AXUIElement) {
     guard str(e, kAXRoleAttribute) == kAXButtonRole, let frame = bounds(e), frame.height >= 50,
       frame.width >= 50, frame.width < 230
     else { return nil }
+    roleDescription = str(e, kAXRoleDescriptionAttribute)
     element = e
     rect = frame
     labels = ([e] + descendants(e)).flatMap { node in
@@ -93,39 +95,67 @@ private struct Tile: Equatable {
       { str(node, $0) }
     }.filter { !$0.isEmpty }
   }
+  // Reject obscured and clipped controls. A hit may land on the avatar
+  // or text inside the button.
+  func visible(in window: AXUIElement) -> Bool {
+    guard get(element, kAXEnabledAttribute) as? Bool == true else { return false }
+    var actions: CFArray?
+    guard AXUIElementCopyActionNames(element, &actions) == .success,
+      (actions as? [String])?.contains(kAXPressAction) == true else { return false }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
+      Float(rect.midX), Float(rect.midY), &hit) == .success, var node = hit
+    else { return false }
+    var found = false
+    for _ in 0..<16 {
+      guard get(node, "AXHidden") as? Bool != true, get(node, "AXVisible") as? Bool != false
+      else { return false }
+      if CFEqual(node, element) { found = true }
+      if CFEqual(node, window) { return found }
+      if found, let clip = bounds(node), !clip.contains(rect) { return false }
+      guard let parent = get(node, kAXParentAttribute),
+        CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+      node = parent as! AXUIElement
+    }
+    return false
+  }
 }
 
 private struct Panel: Equatable {
   let window: AXUIElement
   let frame: CGRect
   let tiles: [Tile]
-  static func read(_ pid: pid_t) -> Panel? {
-    var panels = [Panel]()
-    for window in arr(AXUIElementCreateApplication(pid), kAXWindowsAttribute) {
-      guard let frame = bounds(window) else { continue }
-      var remaining = descendants(window).compactMap(Tile.init).sorted {
-        $0.rect.midY < $1.rect.midY
-      }
-      guard remaining.count >= 2 else { continue }
-      var ordered = [Tile]()
-      while let first = remaining.first {
-        let row = remaining.prefix { $0.rect.midY - first.rect.midY < first.rect.height / 2 }
-        ordered += row.sorted { $0.rect.midX < $1.rect.midX }
-        remaining.removeFirst(row.count)
-      }
-      for (i, tile) in ordered.enumerated() {
-        guard frame.insetBy(dx: -1, dy: -1).contains(tile.rect),
-          !ordered.prefix(i).contains(where: { $0.rect.insetBy(dx: 1, dy: 1).intersects(tile.rect) }
-          )
-        else { return nil }
-      }
-      panels.append(Panel(window: window, frame: frame, tiles: ordered))
+  static func read(_ pid: pid_t, _ directory: Directory) -> Panel? {
+    let windows = arr(AXUIElementCreateApplication(pid), kAXWindowsAttribute)
+    guard windows.count == 1, let window = windows.first, let frame = bounds(window)
+    else { return nil }
+    var remaining = descendants(window).compactMap(Tile.init).sorted {
+      $0.rect.midY < $1.rect.midY
     }
-    return panels.count == 1 ? panels.first : nil
+    guard remaining.count >= 2 else { return nil }
+    var ordered = [Tile]()
+    while let first = remaining.first {
+      let row = remaining.prefix { $0.rect.midY - first.rect.midY < first.rect.height / 2 }
+      ordered += row.sorted { $0.rect.midX < $1.rect.midX }
+      remaining.removeFirst(row.count)
+    }
+    for (i, tile) in ordered.enumerated() {
+      guard frame.contains(tile.rect),
+        !ordered.prefix(i).contains(where: { $0.rect.insetBy(dx: 1, dy: 1).intersects(tile.rect) }
+        )
+      else { return nil }
+    }
+    guard get(window, kAXMinimizedAttribute) as? Bool != true,
+      directory.acceptsPanel(identifier: str(window, kAXIdentifierAttribute),
+        title: str(window, kAXTitleAttribute), profiles: ordered.map {
+          ProfileEvidence(visible: $0.visible(in: window), roleDescription: $0.roleDescription,
+            labels: $0.labels)
+        }) else { return nil }
+    return Panel(window: window, frame: frame, tiles: ordered)
   }
 
   // Filter by owning process and window, so another app covering a tile cannot supply its label.
-  func recognize(_ missing: [Int], pid: pid_t) async throws -> [Int: String] {
+  func recognize(_ missing: [Int], pid: pid_t, directory: Directory) async throws -> [Int: String] {
     let content = try await SCShareableContent.excludingDesktopWindows(
       true, onScreenWindowsOnly: true)
     let windows = content.windows.filter {
@@ -137,6 +167,7 @@ private struct Panel: Equatable {
     config.ignoreShadowsSingleWindow = true
     config.width = Int(frame.width * 2)
     config.height = Int(frame.height * 2)
+    guard foreground(), Panel.read(pid, directory) == self else { return [:] }
     let image = try await SCScreenshotManager.captureImage(
       contentFilter: filter, configuration: config)
     var results = [Int: String]()
@@ -149,10 +180,11 @@ private struct Panel: Equatable {
       request.usesLanguageCorrection = false
       try VNImageRequestHandler(cgImage: crop).perform([request])
       let lines = (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
-        .compactMap { $0.topCandidates(1).first }
-      if lines.allSatisfy({ $0.confidence >= 0.8 }) {
-        results[i] = lines.map(\.string).joined(separator: " ")
-      }
+        .map { $0.topCandidates(10) }
+      guard lines.allSatisfy({ ($0.first?.confidence ?? 0) >= 0.8 }),
+        let name = directory.recognized(lines.map { $0.map(\.string) })
+      else { return [:] }
+      results[i] = name
     }
     return results
   }
@@ -180,7 +212,7 @@ func choose(_ direction: Direction) async -> String? {
   var previous: Panel?
   for _ in 0..<15 {
     try? await Task.sleep(nanoseconds: 150_000_000)
-    guard let pid = systemProcess("ControlCenter"), let panel = Panel.read(pid) else {
+    guard let pid = systemProcess("ControlCenter"), let panel = Panel.read(pid, directory) else {
       previous = nil
       continue
     }
@@ -188,26 +220,33 @@ func choose(_ direction: Direction) async -> String? {
       previous = panel
       continue
     }
-    var labels = panel.tiles.map(\.labels)
-    let missing = labels.indices.filter { directory.matches(labels[$0]).isEmpty }
-    if !missing.isEmpty {
-      guard CGPreflightScreenCaptureAccess() else {
-        _ = CGRequestScreenCaptureAccess()
-        return
-          "Some profile labels require local text recognition. Allow Screen Recording in Privacy & Security, relaunch and retry."
-      }
-      guard let text = try? await panel.recognize(missing, pid: pid) else {
-        return "Could not read the system profile menu."
-      }
-      for i in missing { labels[i] = [text[i] ?? ""] }
-    }
-    guard let index = directory.target(labels, current: NSUserName(), direction: direction) else {
+    guard foreground() else { return nil }
+    let missing = panel.tiles.indices.filter { directory.matches(panel.tiles[$0].labels).isEmpty }
+    if !missing.isEmpty && !CGPreflightScreenCaptureAccess() {
+      _ = CGRequestScreenCaptureAccess()
       return
-        "Could not uniquely identify all visible profiles and the current account. No switch requested."
+        "Some profile labels require local text recognition. Allow Screen Recording in Privacy & Security, relaunch and retry."
     }
-    guard Panel.read(pid) == panel, foreground(),
-      AXUIElementPerformAction(panel.tiles[index].element, kAXPressAction as CFString) == .success
-    else { return "The menu changed or macOS could not select the profile." }
+    func resolve(_ snapshot: Panel) async throws -> [[String]]? {
+      var labels = snapshot.tiles.map(\.labels)
+      if !missing.isEmpty {
+        let text = try await snapshot.recognize(missing, pid: pid, directory: directory)
+        for i in missing {
+          guard let name = text[i] else { return nil }
+          labels[i] = [name]
+        }
+      }
+      return labels
+    }
+    // AX handles can be reused while the displayed names change. Repeat
+    // recognition even when all handles and frames compare equal.
+    guard let first = try? await resolve(panel),
+      let secondPanel = Panel.read(pid, directory), secondPanel == panel,
+      let second = try? await resolve(secondPanel),
+      let index = directory.verifiedTarget(first, second, current: NSUserName(), direction: direction),
+      let fresh = Panel.read(pid, directory), fresh == secondPanel, foreground(),
+      AXUIElementPerformAction(fresh.tiles[index].element, kAXPressAction as CFString) == .success
+    else { return "Could not verify stable profile identities or select the profile." }
     return nil
   }
   return "Could not find a stable menu with at least two visible profiles."

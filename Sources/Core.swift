@@ -28,17 +28,70 @@ struct Directory {
   func matches(_ labels: [String]) -> Set<String> {
     labels.reduce(into: Set<String>()) { $0.formUnion(aliases[normalized($1)] ?? []) }
   }
-  func target(_ profiles: [[String]], current: String, direction: Direction) -> Int? {
-    guard profiles.count > 1 else { return nil }
-    var seen = Set<String>()
-    var start: Int?
-    for (index, labels) in profiles.enumerated() {
-      let ids = matches(labels)
-      guard ids.count == 1, let id = ids.first, seen.insert(id).inserted else { return nil }
-      if id == current { start = index }
+  // Require the leading reading to identify an account. Alternatives can veto it,
+  // but never promote a lower-ranked guess. Bound multiline combinations.
+  func recognized(_ lines: [[String]]) -> String? {
+    guard !lines.isEmpty, lines.count <= 4 else { return nil }
+    var phrases = [""]
+    var evidence = Set<String>()
+    var suffixes = [String]()
+    for line in lines {
+      guard !line.isEmpty, phrases.count * line.count <= 256 else { return nil }
+      phrases = phrases.flatMap { prefix in line.map { prefix + " " + $0 } }
+      suffixes = line + suffixes.flatMap { prefix in line.map { prefix + " " + $0 } }
+      evidence.formUnion(matches(suffixes))
     }
-    guard let start else { return nil }
+    guard evidence.count == 1, let first = phrases.first, matches([first]) == evidence
+    else { return nil }
+    return normalized(first)
+  }
+
+  func identities(_ profiles: [[String]]) -> [String]? {
+    var ids = [String]()
+    for labels in profiles {
+      let found = matches(labels)
+      guard found.count == 1, let id = found.first, !ids.contains(id) else { return nil }
+      ids.append(id)
+    }
+    return ids
+  }
+
+  func target(_ profiles: [[String]], current: String, direction: Direction) -> Int? {
+    guard profiles.count > 1, let ids = identities(profiles),
+      let start = ids.firstIndex(of: current) else { return nil }
     return (start + direction.rawValue + profiles.count) % profiles.count
+  }
+}
+
+// Geometry alone cannot distinguish other Control Center modules from profiles.
+struct ProfileEvidence {
+  let visible: Bool
+  let roleDescription: String
+  let labels: [String]
+}
+
+extension Directory {
+  func acceptsPanel(identifier: String, title: String, profiles: [ProfileEvidence]) -> Bool {
+    guard identifier == "com.apple.menuextra.user" || normalized(title) == "fast user switching",
+      profiles.count >= 2 else { return false }
+    var seen = Set<String>()
+    for profile in profiles {
+      guard profile.visible else { return false }
+      let ids = matches(profile.labels)
+      if ids.isEmpty {
+        guard ["user profile", "user account", "user profile button", "user account button"]
+          .contains(normalized(profile.roleDescription)) else { return false }
+      } else {
+        guard ids.count == 1, let id = ids.first, seen.insert(id).inserted else { return false }
+      }
+    }
+    return true
+  }
+
+  func verifiedTarget(_ first: [[String]], _ second: [[String]], current: String,
+    direction: Direction) -> Int? {
+    guard let ids = identities(first), identities(second) == ids else { return nil }
+    return target(second, current: current, direction: direction)
   }
 }
 
@@ -92,14 +145,26 @@ struct Bindings: Codable, Equatable {
 // Registration IDs belong to keys so swapping directions needs no re-registration.
 final class Registry<Token> {
   let register: (Shortcut, UInt32) -> Token?
-  let release: (Token) -> Void
+  let release: (Token) -> Bool
   private var live: [Shortcut: (UInt32, Token)] = [:]
   private var serial: UInt32 = 0
   private(set) var pair: Bindings?
-  init(register: @escaping (Shortcut, UInt32) -> Token?, release: @escaping (Token) -> Void) {
+  init(register: @escaping (Shortcut, UInt32) -> Token?, release: @escaping (Token) -> Bool) {
     self.register = register
     self.release = release
   }
+  private(set) var failure: String?
+
+  // A failed release can leave a key reserved until exit. Retain every
+  // outstanding token and disable dispatch, including after partial cleanup.
+  private func disable(_ pending: [Shortcut: (UInt32, Token)]) -> String {
+    live.merge(pending) { _, new in new }
+    pair = nil
+    let message = "Could not unregister a shortcut. Shortcuts disabled. Quit and relaunch to release keys."
+    failure = message
+    return message
+  }
+
   func direction(_ id: UInt32) -> Direction? {
     guard let pair else { return nil }
     if live[pair.next]?.0 == id { return .next }
@@ -107,6 +172,7 @@ final class Registry<Token> {
     return nil
   }
   func apply(_ candidate: Bindings, saveTo store: UserDefaults? = nil) -> String? {
+    if let failure { return failure }
     guard candidate.valid, let data = try? JSONEncoder().encode(candidate) else {
       return "Choose two different shortcuts, each with Control, Option or Command."
     }
@@ -115,13 +181,16 @@ final class Registry<Token> {
     for key in wanted where live[key] == nil {
       serial &+= 1
       guard let token = register(key, serial) else {
-        for item in pending.values { release(item.1) }
+        for (key, item) in pending {
+          guard release(item.1) else { return disable(pending) }
+          pending.removeValue(forKey: key)
+        }
         return "\(key.label) is unavailable. Check system and app shortcuts."
       }
       pending[key] = (serial, token)
     }
     for (key, item) in live where !wanted.contains(key) {
-      release(item.1)
+      guard release(item.1) else { return disable(pending) }
       live.removeValue(forKey: key)
     }
     live.merge(pending) { _, new in new }

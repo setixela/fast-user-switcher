@@ -9,7 +9,7 @@ let registry = Registry<EventHotKeyRef>(
       key.code, key.modifiers, EventHotKeyID(signature: signature, id: id),
       GetApplicationEventTarget(), 0, &ref)
     return status == noErr ? ref : nil
-  }, release: { UnregisterEventHotKey($0) })
+  }, release: { UnregisterEventHotKey($0) == noErr })
 
 final class Editor {
   let keys = NSPopUpButton()
@@ -134,7 +134,7 @@ final class Controller: NSObject, NSApplicationDelegate {
   }
   @objc func settings() {
     show(registry.pair ?? .load(.standard))
-    message.stringValue = "Select modifiers and a key for each direction."
+    message.stringValue = registry.failure ?? "Select modifiers and a key for each direction."
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
   }
